@@ -1,4 +1,3 @@
-
 import tkinter as tk
 from tkinter import (Canvas, Frame, Button, Label, Entry, messagebox, filedialog,
                      StringVar, DoubleVar, Listbox, Scrollbar, Toplevel, END, SINGLE, LabelFrame)
@@ -77,6 +76,24 @@ MOVE_COST = [1.0, SQRT2, 1.0, SQRT2, 1.0, SQRT2, 1.0, SQRT2]
 N4, E4, S4, W4 = 0, 1, 2, 3
 DR4 = [-1, 0, 1, 0]; DC4 = [0, 1, 0, -1]
 
+# --- 12-State SPFA Diagonal Solver Constants ---
+SPFA_MAX_COST = 10**9
+SPFA_TRANSITIONS = {
+    0: [ (0, 100, 0), (0, 121, 4), (0, 121, 11), (1, 200, 1), (1, 121, 5), (3, 200, 3), (3, 121, 10), (2, 300, 2) ],
+    1: [ (1, 100, 1), (1, 121, 5), (1, 121, 6), (2, 200, 2), (2, 121, 7), (0, 200, 0), (0, 121, 4), (3, 300, 3) ],
+    2: [ (2, 100, 2), (2, 121, 7), (2, 121, 8), (3, 200, 3), (3, 121, 9), (1, 200, 1), (1, 121, 6), (0, 300, 0) ],
+    3: [ (3, 100, 3), (3, 121, 9), (3, 121, 10), (0, 200, 0), (0, 121, 11), (2, 200, 2), (2, 121, 8), (1, 300, 1) ],
+    4: [ (1, 71, 5), (1, 150, 1), (1, 171, 6) ],
+    5: [ (0, 71, 4), (0, 150, 0), (0, 171, 11) ],
+    6: [ (2, 71, 7), (2, 150, 2), (2, 171, 8) ],
+    7: [ (1, 71, 6), (1, 150, 1), (1, 171, 5) ],
+    8: [ (3, 71, 9), (3, 150, 3), (3, 171, 10) ],
+    9: [ (2, 71, 8), (2, 150, 2), (2, 171, 7) ],
+    10: [ (0, 71, 11), (0, 150, 0), (0, 171, 4) ],
+    11: [ (3, 71, 10), (3, 150, 3), (3, 171, 9) ]
+}
+SPFA_STATE_TO_HEADING = [0, 2, 4, 6, 1, 1, 3, 3, 5, 5, 7, 7]
+
 
 class MazeEditor:
     def __init__(self, master, initial_size=DEFAULT_GRID_SIZE):
@@ -123,6 +140,7 @@ class MazeEditor:
         self.preview_canvas = None
         self.preview_after_id = None
         self.selected_maze_url = None
+        self.github_mazes_cache = None
 
         self.mouse_sim_running = False
         self.sim_paused = False
@@ -886,10 +904,12 @@ class MazeEditor:
             path_shortest, msg_shortest_base = self._calculate_dijkstra_path(TURN_PENALTY_SHORTEST)
             current_turn_weight = self.turn_weight_var.get()
             path_straightest, msg_straightest_base = self._calculate_dijkstra_path(current_turn_weight)
-            path_diagonal, msg_diagonal_base = self._calculate_dijkstra_diag_path(TURN_PENALTY_DIAGONAL)
+            path_diagonal, msg_diagonal_base = self._calculate_spfa_diag_path()
             self.straightest_path_pixel_vertices = self._calculate_pixel_vertices(path_straightest)
+            diag_pixel_vertices = self._calculate_pixel_vertices(path_diagonal)
             dist_left = self._calculate_path_distance(path_left); dist_shortest = self._calculate_path_distance(path_shortest)
-            dist_straightest = self._calculate_path_distance(path_straightest); dist_diagonal = self._calculate_path_distance(path_diagonal)
+            dist_straightest = self._calculate_path_distance(path_straightest)
+            dist_diagonal = self._calculate_vertices_distance(diag_pixel_vertices)
             self.msg_left = f"{msg_left_base}, {dist_left:.2f}m" if path_left else msg_left_base
             self.msg_shortest = f"{msg_shortest_base}, {dist_shortest:.2f}m" if path_shortest else msg_shortest_base
             self.msg_straightest = f"{msg_straightest_base}, {dist_straightest:.2f}m" if path_straightest else msg_straightest_base
@@ -915,6 +935,16 @@ class MazeEditor:
             if dr + dc == 1: distance += CELL_PHYSICAL_SIZE_M
             elif dr == 1 and dc == 1: distance += CELL_PHYSICAL_SIZE_M * SQRT2
         return distance
+
+    def _calculate_vertices_distance(self, vertices):
+        if len(vertices) < 2 or self.cell_visual_size_px <= 0:
+            return 0.0
+        total_px = 0.0
+        for i in range(len(vertices) - 1):
+            x1, y1 = vertices[i]
+            x2, y2 = vertices[i + 1]
+            total_px += math.hypot(x2 - x1, y2 - y1)
+        return (total_px / self.cell_visual_size_px) * CELL_PHYSICAL_SIZE_M
 
     def _calculate_pixel_vertices(self, path):
         if not path: return []
@@ -988,28 +1018,95 @@ class MazeEditor:
                         new_path = path + [(next_r, next_c)]; heapq.heappush(pq, (new_priority, new_cost, new_turns, next_r, next_c, next_dir4, new_path))
         return [], "Unreachable"
 
-    def _calculate_dijkstra_diag_path(self, turn_weight):
+    def _calculate_spfa_diag_path(self):
         gs = self.grid_size
-        start_node = self.start_cell; pq = [(0.0, 0.0, 0, start_node[0], start_node[1], None, [start_node])]; visited = {}
-        while pq:
-            priority, cost, turns, r, c, arr_dir8, path = heapq.heappop(pq)
-            if (r, c) in self.goal_cells: return path, f"Goal ({cost:.1f} cost, {turns}t)"
-            visited_key = (r, c, arr_dir8)
-            if visited_key in visited and visited[visited_key] <= priority: continue
-            visited[visited_key] = priority
-            for next_dir8 in range(len(DR8)):
-                next_r, next_c = r + DR8[next_dir8], c + DC8[next_dir8]
-                if not (0 <= next_r < gs and 0 <= next_c < gs): continue
-                move_ok = (next_dir8 % 2 == 0 and not self.has_wall(r, c, next_dir8 // 2)) or \
-                          (next_dir8 % 2 != 0 and self._can_move_diag(r, c, next_dir8))
-                if move_ok:
-                    move_cost_val = MOVE_COST[next_dir8]; new_cost = cost + move_cost_val
-                    turn_inc = 1 if arr_dir8 is not None and next_dir8 != arr_dir8 else 0
-                    new_turns = turns + turn_inc; new_priority = new_cost + turn_weight * float(new_turns)
-                    next_visited_key = (next_r, next_c, next_dir8)
-                    if next_visited_key not in visited or new_priority < visited[next_visited_key]:
-                        new_path = path + [(next_r, next_c)]; heapq.heappush(pq, (new_priority, new_cost, new_turns, next_r, next_c, next_dir8, new_path))
-        return [], "Unreachable"
+        total_cells = gs * gs
+        m_cost = [[SPFA_MAX_COST] * 12 for _ in range(total_cells)]
+
+        q = deque()
+        in_q = set()
+
+        def push(r, c):
+            idx = r * gs + c
+            if idx not in in_q:
+                q.append((r, c))
+                in_q.add(idx)
+
+        for tr, tc in self.goal_cells:
+            if 0 <= tr < gs and 0 <= tc < gs:
+                m_cost[tr * gs + tc] = [0] * 12
+                for p_dir in range(4):
+                    if not self.has_wall(tr, tc, p_dir):
+                        nr, nc = tr + DR4[p_dir], tc + DC4[p_dir]
+                        if 0 <= nr < gs and 0 <= nc < gs:
+                            push(nr, nc)
+
+        while q:
+            cr, cc = q.popleft()
+            curr_idx = cr * gs + cc
+            in_q.remove(curr_idx)
+            cell_updated = False
+
+            for curr_state in range(12):
+                best_cost = m_cost[curr_idx][curr_state]
+                for exit_dir, step_cost, next_state in SPFA_TRANSITIONS[curr_state]:
+                    if not self.has_wall(cr, cc, exit_dir):
+                        nr, nc = cr + DR4[exit_dir], cc + DC4[exit_dir]
+                        if 0 <= nr < gs and 0 <= nc < gs:
+                            cost = step_cost + m_cost[nr * gs + nc][next_state]
+                            if cost < best_cost:
+                                best_cost = cost
+                if best_cost < m_cost[curr_idx][curr_state]:
+                    m_cost[curr_idx][curr_state] = best_cost
+                    cell_updated = True
+
+            if cell_updated:
+                for p_dir in range(4):
+                    if not self.has_wall(cr, cc, p_dir):
+                        nr, nc = cr + DR4[p_dir], cc + DC4[p_dir]
+                        if 0 <= nr < gs and 0 <= nc < gs:
+                            push(nr, nc)
+
+        start_r, start_c = self.start_cell
+        start_state = N4  # 0 (North)
+        total_cost = m_cost[start_r * gs + start_c][start_state]
+        if total_cost >= SPFA_MAX_COST:
+            return [], "Unreachable"
+
+        path = [(start_r, start_c)]
+        curr_r, curr_c = start_r, start_c
+        curr_state = start_state
+        turns = 0
+
+        for _ in range(total_cells * 2):
+            if (curr_r, curr_c) in self.goal_cells:
+                break
+            best_dir = -1
+            best_next_state = -1
+            best_cost = SPFA_MAX_COST
+
+            for exit_dir, step_cost, next_state in SPFA_TRANSITIONS[curr_state]:
+                if not self.has_wall(curr_r, curr_c, exit_dir):
+                    nr, nc = curr_r + DR4[exit_dir], curr_c + DC4[exit_dir]
+                    if 0 <= nr < gs and 0 <= nc < gs:
+                        cost = step_cost + m_cost[nr * gs + nc][next_state]
+                        if cost < best_cost:
+                            best_cost = cost
+                            best_dir = exit_dir
+                            best_next_state = next_state
+
+            if best_dir == -1:
+                break
+            if SPFA_STATE_TO_HEADING[best_next_state] != SPFA_STATE_TO_HEADING[curr_state]:
+                turns += 1
+            curr_r += DR4[best_dir]
+            curr_c += DC4[best_dir]
+            curr_state = best_next_state
+            path.append((curr_r, curr_c))
+
+        if (curr_r, curr_c) not in self.goal_cells:
+            return [], "Unreachable"
+        return path, f"Goal ({total_cost}c, {turns}t)"
 
     def draw_current_routes(self):
         self.canvas.delete("route_left", "route_shortest", "route_straightest", "route_diagonal", "route_smoothed")
@@ -1250,111 +1347,260 @@ class MazeEditor:
         if not self._check_save_before_action("loading from GitHub"): return
         self._show_download_selection_dialog()
     def _show_download_selection_dialog(self):
-        dialog = Toplevel(self.master); dialog.title("Load Maze from GitHub"); dialog.geometry("550x480"); dialog.transient(self.master); dialog.grab_set()
+        dialog = Toplevel(self.master)
+        dialog.title("Load Maze from GitHub")
+        dialog.geometry("550x480")
+        dialog.transient(self.master)
+        dialog.grab_set()
+
         dialog_size_var = tk.StringVar(value=self.selected_size_var.get())
-        maze_files_dict = {}
-        current_sorted_filenames = []
-        self.preview_canvas = None; self.preview_after_id = None; self.selected_maze_url = None
-        main_frame = Frame(dialog); main_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-        main_frame.rowconfigure(2, weight=1); main_frame.columnconfigure(0, weight=1); main_frame.columnconfigure(1, weight=0)
-        top_frame = Frame(main_frame); top_frame.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
-        size_select_frame = Frame(top_frame, bd=1, relief=tk.GROOVE); size_select_frame.pack(side=tk.LEFT, padx=0)
-        Label(size_select_frame, text="Maze Size:").pack(side=tk.LEFT, padx=(5,2))
-        tk.Radiobutton(size_select_frame, text="16x16", variable=dialog_size_var, value="16", command=lambda: _fetch_list_and_update_ui(dialog, listbox, dialog_size_var, maze_files_dict)).pack(side=tk.LEFT)
-        tk.Radiobutton(size_select_frame, text="32x32", variable=dialog_size_var, value="32", command=lambda: _fetch_list_and_update_ui(dialog, listbox, dialog_size_var, maze_files_dict)).pack(side=tk.LEFT, padx=(0,5))
-        search_frame = Frame(main_frame); search_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 5))
-        Label(search_frame, text="Search:").pack(side=tk.LEFT); search_var = StringVar(); search_entry = Entry(search_frame, textvariable=search_var, width=40); search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(5,0))
-        list_frame = Frame(main_frame); list_frame.grid(row=2, column=0, sticky="nsew", padx=(0, 5)); scrollbar = Scrollbar(list_frame, orient=tk.VERTICAL); scrollbar.pack(side=tk.RIGHT, fill=tk.Y); listbox = Listbox(list_frame, yscrollcommand=scrollbar.set, exportselection=False, selectmode=SINGLE); listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True); scrollbar.config(command=listbox.yview)
-        preview_frame = Frame(main_frame, bd=1, relief=tk.SUNKEN); preview_frame.grid(row=2, column=1, sticky="nsew", padx=(5, 0)); PREVIEW_SIZE = 180; self.preview_canvas = Canvas(preview_frame, width=PREVIEW_SIZE, height=PREVIEW_SIZE, bg="white", bd=0, highlightthickness=0); self.preview_canvas.pack(padx=2, pady=2);
-        button_frame = Frame(main_frame); button_frame.grid(row=3, column=0, columnspan=2, pady=(10, 0)); Button(button_frame, text="Load Selected", command=lambda: on_load_confirm(listbox, maze_files_dict, dialog), width=12).pack(side=tk.LEFT, padx=10); Button(button_frame, text="Cancel", command=dialog.destroy, width=12).pack(side=tk.LEFT, padx=10)
-        def _fetch_list_and_update_ui(parent_dialog, lb, size_var, files_dict_ref):
-            nonlocal current_sorted_filenames
-            lb.delete(0, END); files_dict_ref.clear(); search_var.set("")
-            if self.preview_canvas: self.preview_canvas.delete("all")
-            if self.preview_after_id: parent_dialog.after_cancel(self.preview_after_id); self.preview_after_id = None
-            self.selected_maze_url = None
-            size_str = size_var.get()
-            repo_subpath = "classic" if size_str == "16" else "halfsize"
-            api_url = f"https://api.github.com/repos/micromouseonline/mazefiles/contents/{repo_subpath}"
-            if self.preview_canvas: self.preview_canvas.create_text(PREVIEW_SIZE/2, PREVIEW_SIZE/2, text=f"Fetching {size_str}x{size_str}\nlist...", justify=tk.CENTER, fill="blue")
-            parent_dialog.update_idletasks()
-            try:
-                response = requests.get(api_url, timeout=15); response.raise_for_status(); data = response.json()
-                if not isinstance(data, list): raise ValueError("Invalid API response")
-                files_dict_ref.clear()
-                for item in data:
-                    if isinstance(item,dict) and item.get('type')=='file' and item.get('name','').lower().endswith((".txt",".maze")) and item.get('download_url'):
-                         files_dict_ref[item['name']] = item['download_url']
-                current_sorted_filenames = sorted(files_dict_ref.keys(), key=str.lower)
-                for name in current_sorted_filenames: lb.insert(END, name)
-                if self.preview_canvas:
-                     self.preview_canvas.delete("all")
-                     msg = "Select a maze\nto preview" if files_dict_ref else f"No {size_str}x{size_str} mazes\nfound in repo."
-                     clr = "grey" if files_dict_ref else "orange"
-                     self.preview_canvas.create_text(PREVIEW_SIZE/2, PREVIEW_SIZE/2, text=msg, justify=tk.CENTER, fill=clr)
-            except (requests.exceptions.RequestException, ValueError, Exception) as e:
-                 err_msg = f"Error fetching list:\n{type(e).__name__}"
-                 if self.preview_canvas and self.preview_canvas.winfo_exists():
-                      self.preview_canvas.delete("all"); self.preview_canvas.create_text(PREVIEW_SIZE/2, PREVIEW_SIZE/2, text=err_msg, justify=tk.CENTER, fill="red")
-                 print(f"Error fetching GitHub list: {e}")
+        mazes_by_size = {"16": [], "32": []}  # Each entry is (filename, download_url)
+        displayed_items = []
+        mazes_fetched = False
+
+        self.preview_canvas = None
+        self.preview_after_id = None
+        self.selected_maze_url = None
+
+        main_frame = Frame(dialog)
+        main_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        main_frame.rowconfigure(2, weight=1)
+        main_frame.columnconfigure(0, weight=1)
+        main_frame.columnconfigure(1, weight=0)
+
+        top_frame = Frame(main_frame)
+        top_frame.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        size_select_frame = Frame(top_frame, bd=1, relief=tk.GROOVE)
+        size_select_frame.pack(side=tk.LEFT, padx=0)
+        Label(size_select_frame, text="Maze Size:").pack(side=tk.LEFT, padx=(5, 2))
+
+        search_frame = Frame(main_frame)
+        search_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 5))
+        Label(search_frame, text="Search:").pack(side=tk.LEFT)
+        search_var = StringVar()
+        search_entry = Entry(search_frame, textvariable=search_var, width=40)
+        search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(5, 0))
+
+        list_frame = Frame(main_frame)
+        list_frame.grid(row=2, column=0, sticky="nsew", padx=(0, 5))
+        scrollbar = Scrollbar(list_frame, orient=tk.VERTICAL)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        listbox = Listbox(list_frame, yscrollcommand=scrollbar.set, exportselection=False, selectmode=SINGLE)
+        listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.config(command=listbox.yview)
+
+        preview_frame = Frame(main_frame, bd=1, relief=tk.SUNKEN)
+        preview_frame.grid(row=2, column=1, sticky="nsew", padx=(5, 0))
+        PREVIEW_SIZE = 180
+        self.preview_canvas = Canvas(preview_frame, width=PREVIEW_SIZE, height=PREVIEW_SIZE, bg="white", bd=0, highlightthickness=0)
+        self.preview_canvas.pack(padx=2, pady=2)
+
+        button_frame = Frame(main_frame)
+        button_frame.grid(row=3, column=0, columnspan=2, pady=(10, 0))
+        Button(button_frame, text="Load Selected", command=lambda: on_load_confirm(listbox, dialog), width=12).pack(side=tk.LEFT, padx=10)
+        Button(button_frame, text="Cancel", command=dialog.destroy, width=12).pack(side=tk.LEFT, padx=10)
+
         def _update_listbox_filter(*args):
-            search_term = search_var.get().lower().strip(); listbox.delete(0, END)
-            for filename in current_sorted_filenames:
-                if not search_term or search_term in filename.lower(): listbox.insert(END, filename)
-            if self.preview_canvas: self.preview_canvas.delete("all"); self.preview_canvas.create_text(PREVIEW_SIZE/2, PREVIEW_SIZE/2, text="(Filter active)", fill="grey")
-            if self.preview_after_id: dialog.after_cancel(self.preview_after_id); self.preview_after_id = None
+            nonlocal displayed_items
+            if self.preview_after_id:
+                dialog.after_cancel(self.preview_after_id)
+                self.preview_after_id = None
             self.selected_maze_url = None
-        search_var.trace_add("write", _update_listbox_filter)
-        def _fetch_and_draw_preview(filename, url):
-            if not self.preview_canvas or not self.preview_canvas.winfo_exists(): return
-            self.preview_canvas.delete("all"); self.preview_canvas.create_text(PREVIEW_SIZE/2, PREVIEW_SIZE/2, text=f"Loading\n{filename}...", justify=tk.CENTER, fill="blue"); self.preview_canvas.update_idletasks()
+
+            size_str = dialog_size_var.get()
+            items_for_size = mazes_by_size.get(size_str, [])
+            search_term = search_var.get().lower().strip()
+
+            listbox.delete(0, END)
+            displayed_items = []
+            for filename, url in items_for_size:
+                if not search_term or search_term in filename.lower():
+                    displayed_items.append((filename, url))
+                    listbox.insert(END, filename)
+
+            if self.preview_canvas and self.preview_canvas.winfo_exists():
+                self.preview_canvas.delete("all")
+                if not mazes_fetched:
+                    return
+                if search_term:
+                    msg = "(Filter active)" if displayed_items else "(No matches)"
+                    clr = "grey"
+                elif displayed_items:
+                    msg = "Select a maze\nto preview"
+                    clr = "grey"
+                else:
+                    msg = f"No {size_str}x{size_str} mazes\nfound in repo."
+                    clr = "orange"
+                self.preview_canvas.create_text(PREVIEW_SIZE / 2, PREVIEW_SIZE / 2, text=msg, justify=tk.CENTER, fill=clr)
+
+        def _on_size_change():
+            if not mazes_fetched:
+                _fetch_all_mazes_and_update_ui()
+            else:
+                _update_listbox_filter()
+
+        tk.Radiobutton(size_select_frame, text="16x16", variable=dialog_size_var, value="16", command=_on_size_change).pack(side=tk.LEFT)
+        tk.Radiobutton(size_select_frame, text="32x32", variable=dialog_size_var, value="32", command=_on_size_change).pack(side=tk.LEFT, padx=(0, 5))
+
+        def _fetch_all_mazes_and_update_ui():
+            nonlocal mazes_fetched
+            listbox.delete(0, END)
+            mazes_by_size["16"] = []
+            mazes_by_size["32"] = []
+            displayed_items.clear()
+            if self.preview_after_id:
+                dialog.after_cancel(self.preview_after_id)
+                self.preview_after_id = None
+            self.selected_maze_url = None
+
+            if self.preview_canvas and self.preview_canvas.winfo_exists():
+                self.preview_canvas.delete("all")
+                self.preview_canvas.create_text(PREVIEW_SIZE / 2, PREVIEW_SIZE / 2, text="Fetching maze\nlist...", justify=tk.CENTER, fill="blue")
+            dialog.update_idletasks()
+
             try:
-                response = requests.get(url, timeout=10); response.raise_for_status()
-                content = response.text; lines = content.splitlines(); lines = [line.rstrip() for line in lines if line.strip()]
+                dirs_to_visit = deque(["https://api.github.com/repos/micromouseonline/mazefiles/contents"])
+                while dirs_to_visit:
+                    api_url = dirs_to_visit.popleft()
+                    response = requests.get(api_url, timeout=15)
+                    response.raise_for_status()
+                    data = response.json()
+                    if not isinstance(data, list):
+                        raise ValueError("Invalid API response")
+
+                    for item in data:
+                        if not isinstance(item, dict):
+                            continue
+                        item_type = item.get('type')
+                        if item_type == 'dir' and item.get('url'):
+                            dirs_to_visit.append(item['url'])
+                        elif item_type == 'file':
+                            name = item.get('name', '')
+                            download_url = item.get('download_url')
+                            file_size = item.get('size') or 0
+                            if name.lower().endswith((".txt", ".maze")) and download_url:
+                                if 1500 <= file_size < 5000:
+                                    mazes_by_size["16"].append((name, download_url))
+                                elif 5000 <= file_size <= 25000:
+                                    mazes_by_size["32"].append((name, download_url))
+
+                mazes_by_size["16"].sort(key=lambda x: x[0].lower())
+                mazes_by_size["32"].sort(key=lambda x: x[0].lower())
+                self.github_mazes_cache = {
+                    "16": list(mazes_by_size["16"]),
+                    "32": list(mazes_by_size["32"]),
+                }
+                mazes_fetched = True
+                _update_listbox_filter()
+            except (requests.exceptions.RequestException, ValueError, Exception) as e:
+                mazes_fetched = False
+                err_msg = f"Error fetching list:\n{type(e).__name__}"
+                if self.preview_canvas and self.preview_canvas.winfo_exists():
+                    self.preview_canvas.delete("all")
+                    self.preview_canvas.create_text(PREVIEW_SIZE / 2, PREVIEW_SIZE / 2, text=err_msg, justify=tk.CENTER, fill="red")
+                print(f"Error fetching GitHub list: {e}")
+
+        Button(top_frame, text="Refresh", command=_fetch_all_mazes_and_update_ui).pack(side=tk.RIGHT)
+        search_var.trace_add("write", _update_listbox_filter)
+
+        def _fetch_and_draw_preview(filename, url):
+            if not self.preview_canvas or not self.preview_canvas.winfo_exists():
+                return
+            self.preview_canvas.delete("all")
+            self.preview_canvas.create_text(PREVIEW_SIZE / 2, PREVIEW_SIZE / 2, text=f"Loading\n{filename}...", justify=tk.CENTER, fill="blue")
+            self.preview_canvas.update_idletasks()
+            try:
+                response = requests.get(url, timeout=10)
+                response.raise_for_status()
+                content = response.text
+                lines = content.splitlines()
+                lines = [line.rstrip() for line in lines if line.strip()]
                 preview_grid_size = -1
-                if len(lines)==2*16+1: preview_grid_size=16
-                elif len(lines)==2*32+1: preview_grid_size=32
-                else: raise ValueError(f"Invalid rows")
-                expected_cols = 4*preview_grid_size+1
-                if not lines or len(lines[0])<expected_cols: raise ValueError(f"Invalid cols")
+                if len(lines) == 2 * 16 + 1:
+                    preview_grid_size = 16
+                elif len(lines) == 2 * 32 + 1:
+                    preview_grid_size = 32
+                else:
+                    raise ValueError("Invalid rows")
+                expected_cols = 4 * preview_grid_size + 1
+                if not lines or len(lines[0]) < expected_cols:
+                    raise ValueError("Invalid cols")
                 gs = preview_grid_size
-                h_w=[[False for _ in range(gs)] for _ in range(gs+1)]; v_w=[[False for _ in range(gs+1)] for _ in range(gs)]
+                h_w = [[False for _ in range(gs)] for _ in range(gs + 1)]
+                v_w = [[False for _ in range(gs + 1)] for _ in range(gs)]
                 for r_idx, line in enumerate(lines):
-                    if r_idx%2==0:
-                        r_wall = r_idx//2
-                        if 0<=r_wall<=gs:
-                            for c in range(gs): char_idx=c*4+2; h_w[r_wall][c]=(line[char_idx]=='-') if char_idx<len(line) else False
+                    if r_idx % 2 == 0:
+                        r_wall = r_idx // 2
+                        if 0 <= r_wall <= gs:
+                            for c in range(gs):
+                                char_idx = c * 4 + 2
+                                h_w[r_wall][c] = (line[char_idx] == '-') if char_idx < len(line) else False
                     else:
-                        r_cell=(r_idx-1)//2
-                        if 0<=r_cell<gs:
-                            for c in range(gs+1): char_idx=c*4; v_w[r_cell][c]=(line[char_idx]=='|') if char_idx<len(line) else False
+                        r_cell = (r_idx - 1) // 2
+                        if 0 <= r_cell < gs:
+                            for c in range(gs + 1):
+                                char_idx = c * 4
+                                v_w[r_cell][c] = (line[char_idx] == '|') if char_idx < len(line) else False
                 self._draw_maze_on_canvas(self.preview_canvas, h_w, v_w, PREVIEW_SIZE, grid_size_override=gs)
             except (requests.exceptions.RequestException, ValueError, IndexError, Exception) as e:
-                 if self.preview_canvas and self.preview_canvas.winfo_exists():
-                     self.preview_canvas.delete("all"); err_msg = f"Preview Error:\n{type(e).__name__}"
-                     if isinstance(e, requests.exceptions.Timeout): err_msg = "Preview Error:\nTimeout"
-                     elif isinstance(e, requests.exceptions.ConnectionError): err_msg = "Preview Error:\nNetwork"
-                     elif isinstance(e, ValueError): err_msg = "Preview Error:\nInvalid Format/Size"
-                     self.preview_canvas.create_text(PREVIEW_SIZE/2, PREVIEW_SIZE/2, text=err_msg, justify=tk.CENTER, fill="red")
+                if self.preview_canvas and self.preview_canvas.winfo_exists():
+                    self.preview_canvas.delete("all")
+                    err_msg = f"Preview Error:\n{type(e).__name__}"
+                    if isinstance(e, requests.exceptions.Timeout):
+                        err_msg = "Preview Error:\nTimeout"
+                    elif isinstance(e, requests.exceptions.ConnectionError):
+                        err_msg = "Preview Error:\nNetwork"
+                    elif isinstance(e, ValueError):
+                        err_msg = "Preview Error:\nInvalid Format/Size"
+                    self.preview_canvas.create_text(PREVIEW_SIZE / 2, PREVIEW_SIZE / 2, text=err_msg, justify=tk.CENTER, fill="red")
+
         def _on_preview_selection(event=None):
-            if self.preview_after_id: dialog.after_cancel(self.preview_after_id); self.preview_after_id = None
+            if self.preview_after_id:
+                dialog.after_cancel(self.preview_after_id)
+                self.preview_after_id = None
             idx = listbox.curselection()
-            if not idx:
-                if self.preview_canvas: self.preview_canvas.delete("all"); self.preview_canvas.create_text(PREVIEW_SIZE/2, PREVIEW_SIZE/2, text="(No selection)", fill="grey")
-                self.selected_maze_url = None; return
-            filename = listbox.get(idx[0]); url = maze_files_dict.get(filename); self.selected_maze_url = url
-            if url: self.preview_after_id = dialog.after(300, lambda u=url, f=filename: _fetch_and_draw_preview(f, u))
-            else:
-                if self.preview_canvas: self.preview_canvas.delete("all"); self.preview_canvas.create_text(PREVIEW_SIZE/2, PREVIEW_SIZE/2, text="Error:\nURL missing?", fill="red")
+            if not idx or idx[0] >= len(displayed_items):
+                if self.preview_canvas and self.preview_canvas.winfo_exists():
+                    self.preview_canvas.delete("all")
+                    self.preview_canvas.create_text(PREVIEW_SIZE / 2, PREVIEW_SIZE / 2, text="(No selection)", fill="grey")
                 self.selected_maze_url = None
+                return
+            filename, url = displayed_items[idx[0]]
+            self.selected_maze_url = url
+            if url:
+                self.preview_after_id = dialog.after(300, lambda u=url, f=filename: _fetch_and_draw_preview(f, u))
+            else:
+                if self.preview_canvas and self.preview_canvas.winfo_exists():
+                    self.preview_canvas.delete("all")
+                    self.preview_canvas.create_text(PREVIEW_SIZE / 2, PREVIEW_SIZE / 2, text="Error:\nURL missing?", fill="red")
+                self.selected_maze_url = None
+
         listbox.bind("<<ListboxSelect>>", _on_preview_selection)
-        def on_load_confirm(lb, files_dict, dlg):
-            idx = lb.curselection(); filename=lb.get(idx[0]) if idx else None; url=files_dict.get(filename) if filename else None
-            if url: dlg.destroy(); self._download_and_load_selected_maze(filename, url)
-            else: messagebox.showwarning("Select", "Please select a maze file.", parent=dlg)
-        listbox.bind("<Double-1>", lambda e:on_load_confirm(listbox, maze_files_dict, dialog)); listbox.bind("<Return>", lambda e:on_load_confirm(listbox, maze_files_dict, dialog))
-        _fetch_list_and_update_ui(dialog, listbox, dialog_size_var, maze_files_dict)
-        search_entry.focus_set(); dialog.wait_window()
+
+        def on_load_confirm(lb, dlg):
+            idx = lb.curselection()
+            if idx and idx[0] < len(displayed_items):
+                filename, url = displayed_items[idx[0]]
+                if url:
+                    dlg.destroy()
+                    self._download_and_load_selected_maze(filename, url)
+                    return
+            messagebox.showwarning("Select", "Please select a maze file.", parent=dlg)
+
+        listbox.bind("<Double-1>", lambda e: on_load_confirm(listbox, dialog))
+        listbox.bind("<Return>", lambda e: on_load_confirm(listbox, dialog))
+
+        cached = getattr(self, 'github_mazes_cache', None)
+        if cached:
+            mazes_by_size["16"] = list(cached["16"])
+            mazes_by_size["32"] = list(cached["32"])
+            mazes_fetched = True
+            _update_listbox_filter()
+        else:
+            _fetch_all_mazes_and_update_ui()
+
+        search_entry.focus_set()
+        dialog.wait_window()
     def _draw_maze_on_canvas(self, target_canvas, h_walls, v_walls, target_size_px, grid_size_override=None):
         target_canvas.delete("all")
         gs = grid_size_override if grid_size_override is not None else self.grid_size
@@ -1379,50 +1625,84 @@ class MazeEditor:
         except Exception as e: target_canvas.delete("all"); target_canvas.create_text(target_size_px/2, target_size_px/2, text=f"Preview Error:\n{type(e).__name__}", justify=tk.CENTER, fill="red")
     def _download_and_load_selected_maze(self, filename, download_url):
         self.clear_comparison()
-        self.update_status(f"Downloading '{filename}'..."); self.master.update()
+        self.update_status(f"Downloading '{filename}'...")
+        self.master.update()
         self.show_sim_results = False
         try:
-            response = requests.get(download_url, timeout=15); response.raise_for_status(); content = response.text
-            lines = content.splitlines(); lines = [line.rstrip() for line in lines if line.strip()]
+            response = requests.get(download_url, timeout=15)
+            response.raise_for_status()
+            content = response.text
+            lines = content.splitlines()
+            lines = [line.rstrip() for line in lines if line.strip()]
             detected_size = -1
-            if len(lines)==2*16+1: detected_size=16
-            elif len(lines)==2*32+1: detected_size=32
-            else: raise ValueError(f"Unsupported row count ({len(lines)}).")
-            expected_cols = 4*detected_size+1
-            if not lines or len(lines[0])<expected_cols: raise ValueError(f"Invalid column count.")
+            if len(lines) == 2 * 16 + 1:
+                detected_size = 16
+            elif len(lines) == 2 * 32 + 1:
+                detected_size = 32
+            else:
+                raise ValueError(f"Unsupported row count ({len(lines)}).")
+            expected_cols = 4 * detected_size + 1
+            if not lines or len(lines[0]) < expected_cols:
+                raise ValueError("Invalid column count.")
+
+            self.maze_modified = False
             if self.grid_size != detected_size:
-                self.selected_size_var.set(str(detected_size))
-            gs = int(self.selected_size_var.get())
-            new_h=[[False for _ in range(gs)] for _ in range(gs+1)]; new_v=[[False for _ in range(gs+1)] for _ in range(gs)]
+                if not self._set_grid_size(detected_size):
+                    raise RuntimeError("Failed to set size.")
+            gs = self.grid_size
+
+            new_h = [[False for _ in range(gs)] for _ in range(gs + 1)]
+            new_v = [[False for _ in range(gs + 1)] for _ in range(gs)]
             loaded_goal_cells = set()
             loaded_start_cell = None
             for r_idx, line in enumerate(lines):
-                if r_idx%2==0:
-                    r_wall = r_idx//2
-                    if 0<=r_wall<=gs:
-                        for c in range(gs): char_idx=c*4+2; new_h[r_wall][c]=(line[char_idx]=='-') if char_idx<len(line) else False
+                if r_idx % 2 == 0:
+                    r_wall = r_idx // 2
+                    if 0 <= r_wall <= gs:
+                        for c in range(gs):
+                            char_idx = c * 4 + 2
+                            new_h[r_wall][c] = (line[char_idx] == '-') if char_idx < len(line) else False
                 else:
-                    r_cell=(r_idx-1)//2
-                    if 0<=r_cell<gs:
-                        for c in range(gs+1):
-                            char_idx=c*4; new_v[r_cell][c]=(line[char_idx]=='|') if char_idx<len(line) else False
+                    r_cell = (r_idx - 1) // 2
+                    if 0 <= r_cell < gs:
+                        for c in range(gs + 1):
+                            char_idx = c * 4
+                            new_v[r_cell][c] = (line[char_idx] == '|') if char_idx < len(line) else False
                             if c < gs:
-                                content_idx = c*4 + 1
+                                content_idx = c * 4 + 1
                                 if content_idx + 2 < len(line):
-                                    content = line[content_idx:content_idx+3]
-                                    if content == " G ": loaded_goal_cells.add((r_cell, c))
-                                    elif content == " S ": loaded_start_cell = (r_cell, c)
-            self.h_walls=new_h; self.v_walls=new_v; self.initialize_outer_walls()
+                                    content = line[content_idx:content_idx + 3]
+                                    if content == " G ":
+                                        loaded_goal_cells.add((r_cell, c))
+                                    elif content == " S ":
+                                        loaded_start_cell = (r_cell, c)
+            self.h_walls = new_h
+            self.v_walls = new_v
+            self.initialize_outer_walls()
             self.goal_cells = loaded_goal_cells if loaded_goal_cells else self._default_goal_cells.copy()
             self.start_cell = loaded_start_cell if loaded_start_cell is not None else (gs - 1, 0)
             self.start_pos_lh = (self.start_cell[0], self.start_cell[1], N4)
-            self.current_maze_file = f"GitHub: {filename}"; self.maze_modified=False
-            self._update_window_title(); self.find_and_draw_routes()
+            self.current_maze_file = f"GitHub: {filename}"
+            self.maze_modified = False
+            self._update_window_title()
+            self.find_and_draw_routes()
             self.update_status(f"Loaded {gs}x{gs} maze '{filename}' from GitHub.")
-        except requests.exceptions.Timeout: messagebox.showerror("Error", f"Timeout dl '{filename}'.", parent=self.master); self.update_status("Download failed (timeout)."); self.current_maze_file=None; self.maze_modified=False; self._update_window_title()
-        except requests.exceptions.RequestException as e: messagebox.showerror("Error", f"Network error dl:\n{e}", parent=self.master); self.update_status("Download failed (network)."); self.current_maze_file=None; self.maze_modified=False; self._update_window_title()
-        except ValueError as e: messagebox.showerror("Error", f"Invalid format/size '{filename}':\n{e}", parent=self.master); self.update_status(f"Load failed: {e}"); self.current_maze_file=None; self.maze_modified=False; self._update_window_title()
-        except Exception as e: messagebox.showerror("Error", f"Failed process '{filename}':\n{e}", parent=self.master); self.update_status("Load failed."); self.current_maze_file=None; self.maze_modified=False; self._update_window_title()
+        except requests.exceptions.Timeout:
+            messagebox.showerror("Error", f"Timeout dl '{filename}'.", parent=self.master)
+            self.update_status("Download failed (timeout).")
+            self.current_maze_file = None; self.maze_modified = False; self._update_window_title()
+        except requests.exceptions.RequestException as e:
+            messagebox.showerror("Error", f"Network error dl:\n{e}", parent=self.master)
+            self.update_status("Download failed (network).")
+            self.current_maze_file = None; self.maze_modified = False; self._update_window_title()
+        except ValueError as e:
+            messagebox.showerror("Error", f"Invalid format/size '{filename}':\n{e}", parent=self.master)
+            self.update_status(f"Load failed: {e}")
+            self.current_maze_file = None; self.maze_modified = False; self._update_window_title()
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed process '{filename}':\n{e}", parent=self.master)
+            self.update_status("Load failed.")
+            self.current_maze_file = None; self.maze_modified = False; self._update_window_title()
     def update_status(self, message):
         self.status_label.config(text=message)
     def _save_sim_state(self):
