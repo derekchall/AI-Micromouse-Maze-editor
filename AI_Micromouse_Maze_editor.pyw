@@ -342,6 +342,7 @@ class MazeEditor:
         Button(maze_actions_group, text="Save", command=self.save_maze_text).pack(fill=tk.X, padx=5, pady=2)
         Button(maze_actions_group, text="Load", command=self.load_maze_text).pack(fill=tk.X, padx=5, pady=2)
         Button(maze_actions_group, text="Load from GitHub", command=self.fetch_github_maze_list).pack(fill=tk.X, padx=5, pady=2)
+        Button(maze_actions_group, text="Load from Photo", command=self.load_maze_from_photo).pack(fill=tk.X, padx=5, pady=2)
         
         # --- Group for Analysis (Sim & Compare) ---
         analysis_tools_group = LabelFrame(left_control_frame, text="Analysis")
@@ -1341,6 +1342,107 @@ class MazeEditor:
         except FileNotFoundError: messagebox.showerror("Load Error", f"File not found:\n{filename}", parent=self.master); self.update_status("Load failed: File not found."); self.current_maze_file=None; self.maze_modified=False; self._update_window_title()
         except ValueError as e: messagebox.showerror("Load Error", f"Invalid format/size:\n{e}", parent=self.master); self.update_status(f"Load failed: {e}"); self.current_maze_file=None; self.maze_modified=False; self._update_window_title()
         except Exception as e: messagebox.showerror("Load Error", f"Unexpected error:\n{e}", parent=self.master); self.update_status("Load failed."); self.current_maze_file=None; self.maze_modified=False; self._update_window_title()
+    def load_maze_from_photo(self):
+        self.clear_comparison()
+        if self.mouse_sim_running or self.sim_paused:
+            self.stop_mouse_simulation()
+        if not self._check_save_before_action("loading from photo"):
+            return
+
+        pictomaze_script_name = "pictomaze.py"
+        pictomaze_script_path = os.path.join(SCRIPT_DIR, pictomaze_script_name)
+        if not os.path.exists(pictomaze_script_path):
+            messagebox.showerror(
+                "File Not Found",
+                f"The script '{pictomaze_script_name}' was not found in the same directory.",
+                parent=self.master
+            )
+            return
+
+        self.update_status("Opening photo maze tool...")
+        self.master.update()
+
+        try:
+            res = subprocess.run([sys.executable, pictomaze_script_path], cwd=SCRIPT_DIR)
+        except Exception as e:
+            messagebox.showerror("Launch Error", f"Failed to run '{pictomaze_script_name}':\n{e}", parent=self.master)
+            self.update_status("Failed to launch photo maze tool.")
+            return
+
+        if res.returncode != 0:
+            self.update_status("Photo maze import cancelled.")
+            return
+
+        output_path = os.path.join(SCRIPT_DIR, "maze_output.txt")
+        self.show_sim_results = False
+        try:
+            with open(output_path, "r") as f:
+                maze_text = f.read()
+
+            lines = [line.rstrip() for line in maze_text.splitlines() if line.strip()]
+            detected_size = -1
+            if len(lines) == 2 * 16 + 1:
+                detected_size = 16
+            elif len(lines) == 2 * 32 + 1:
+                detected_size = 32
+            else:
+                raise ValueError(f"Unsupported row count ({len(lines)}).")
+            expected_cols = 4 * detected_size + 1
+            if not lines or len(lines[0]) < expected_cols:
+                raise ValueError("Invalid column count.")
+
+            self.maze_modified = False
+            if self.grid_size != detected_size:
+                if not self._set_grid_size(detected_size):
+                    raise RuntimeError("Failed to set size.")
+            gs = self.grid_size
+
+            new_h = [[False for _ in range(gs)] for _ in range(gs + 1)]
+            new_v = [[False for _ in range(gs + 1)] for _ in range(gs)]
+            loaded_goal_cells = set()
+            loaded_start_cell = None
+            for r_idx, line in enumerate(lines):
+                if r_idx % 2 == 0:
+                    r_wall = r_idx // 2
+                    if 0 <= r_wall <= gs:
+                        for c in range(gs):
+                            char_idx = c * 4 + 2
+                            new_h[r_wall][c] = (line[char_idx] == '-') if char_idx < len(line) else False
+                else:
+                    r_cell = (r_idx - 1) // 2
+                    if 0 <= r_cell < gs:
+                        for c in range(gs + 1):
+                            char_idx = c * 4
+                            new_v[r_cell][c] = (line[char_idx] == '|') if char_idx < len(line) else False
+                            if c < gs:
+                                content_idx = c * 4 + 1
+                                if content_idx + 2 < len(line):
+                                    content = line[content_idx:content_idx + 3]
+                                    if content == " G ":
+                                        loaded_goal_cells.add((r_cell, c))
+                                    elif content == " S ":
+                                        loaded_start_cell = (r_cell, c)
+
+            self.h_walls = new_h
+            self.v_walls = new_v
+            self.initialize_outer_walls()
+            self.goal_cells = loaded_goal_cells if loaded_goal_cells else self._default_goal_cells.copy()
+            self.start_cell = loaded_start_cell if loaded_start_cell is not None else (gs - 1, 0)
+            self.start_pos_lh = (self.start_cell[0], self.start_cell[1], N4)
+            self.current_maze_file = None
+            self.maze_modified = True
+            self._update_window_title()
+            self.find_and_draw_routes()
+            self.update_status(f"Loaded {gs}x{gs} maze from photo.")
+        except FileNotFoundError:
+            messagebox.showerror("Load Error", f"Output file not found:\n{output_path}", parent=self.master)
+            self.update_status("Load from photo failed: maze_output.txt not found.")
+        except ValueError as e:
+            messagebox.showerror("Load Error", f"Invalid format/size:\n{e}", parent=self.master)
+            self.update_status(f"Load from photo failed: {e}")
+        except Exception as e:
+            messagebox.showerror("Load Error", f"Unexpected error:\n{e}", parent=self.master)
+            self.update_status("Load from photo failed.")
     def fetch_github_maze_list(self):
         if self.mouse_sim_running or self.sim_paused:
             self.stop_mouse_simulation()
