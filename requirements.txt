@@ -1,5 +1,7 @@
-numpy        # Required by SciPy and for numerical operations
-scipy        # Used for route smoothing (scipy.interpolate)
-requests     # Used for fetching maze lists/files from GitHub
-pygame	 # Used for sound in Pacman mode
-ursina	 # Used for 3d stuff
+numpy          # Numerical operations (used by editor, PicToMaze, Pac-Man, and SciPy)
+scipy          # Route smoothing (scipy.interpolate) in the maze editor
+requests       # Fetching maze lists/files from GitHub in the maze editor
+Pillow         # Image handling/export (PIL) in the maze editor
+pygame         # Sound effects in Pac-Man mode
+ursina         # 3D maze viewer and simulator
+opencv-python  # Photo-to-maze image processing (cv2) in PicToMaze.py
