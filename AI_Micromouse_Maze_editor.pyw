@@ -126,11 +126,11 @@ class MazeEditor:
         self.turn_weight_var = DoubleVar(value=DEFAULT_TURN_WEIGHT_STRAIGHTEST)
         self.turn_weight_var.trace_add("write", self.on_config_change)
 
-        self.show_route_left_var = tk.BooleanVar(value=True)
-        self.show_route_shortest_var = tk.BooleanVar(value=True)
+        self.show_route_left_var = tk.BooleanVar(value=False)
+        self.show_route_shortest_var = tk.BooleanVar(value=False)
         self.show_route_straightest_var = tk.BooleanVar(value=True)
-        self.show_route_diagonal_var = tk.BooleanVar(value=False)
-        self.show_route_smoothed_var = tk.BooleanVar(value=True)
+        self.show_route_diagonal_var = tk.BooleanVar(value=True)
+        self.show_route_smoothed_var = tk.BooleanVar(value=False)
         self.highlight_open_cells_var = tk.BooleanVar(value=False)
         self.show_flood_fill_var = tk.BooleanVar(value=False)
 
@@ -1107,45 +1107,69 @@ class MazeEditor:
 
         if (curr_r, curr_c) not in self.goal_cells:
             return [], "Unreachable"
-        return path, f"Goal ({total_cost}c, {turns}t)"
+        cell_count = len(path) - 1
+        return path, f"Goal ({cell_count}c, {turns}t)"
 
     def draw_current_routes(self):
         self.canvas.delete("route_left", "route_shortest", "route_straightest", "route_diagonal", "route_smoothed")
         if self.mouse_sim_running or self.sim_paused or self.in_comparison_mode: return
-        visibility_map = { "route_left": self.show_route_left_var, "route_shortest": self.show_route_shortest_var, "route_diagonal": self.show_route_diagonal_var, "route_straightest": self.show_route_straightest_var, "route_smoothed": self.show_route_smoothed_var }
-        line_options_sharp = {'width': ROUTE_WIDTH, 'capstyle': tk.BUTT}; line_options_shortest = {'width': ROUTE_WIDTH + 2, 'capstyle': tk.ROUND}; line_options_round = {'width': ROUTE_WIDTH, 'capstyle': tk.ROUND}; line_options_straightest = {'width': ROUTE_WIDTH, 'capstyle': tk.ROUND}; line_options_smoothed = {'width': ROUTE_WIDTH, 'capstyle': tk.ROUND, 'dash': (4, 4)}
-        paths_colors_tags_basic = [
-            (self.route_path_shortest, self.theme['route_shortest'], "route_shortest"),
-            (self.route_path_diagonal, self.theme['route_diagonal'], "route_diagonal"),
-            (self.route_path_left, self.theme['route_left'], "route_left")
-        ]
-        for path, color, tag in paths_colors_tags_basic:
-            visibility_var = visibility_map.get(tag)
-            if not visibility_var or not visibility_var.get() or not path: continue
-            if tag == "route_left":
-                 if len(path) < 2: continue
-                 points = [coord for r,c in path for coord in self.cell_center_to_pixel(r,c)]
-                 if len(points) >= 4: self.canvas.create_line(points, fill=color, tags=tag, **line_options_sharp)
-            else:
-                path_vertices = self._calculate_pixel_vertices(path)
-                if len(path_vertices) >= 2:
-                     current_line_options = line_options_shortest if tag == "route_shortest" else line_options_round
-                     segment_points_flat = [coord for point in path_vertices for coord in point]
-                     self.canvas.create_line(segment_points_flat, fill=color, tags=tag, **current_line_options)
-        if visibility_map["route_straightest"].get() and len(self.straightest_path_pixel_vertices) >= 2:
-            straightest_points_flat = [coord for point in self.straightest_path_pixel_vertices for coord in point]
-            self.canvas.create_line(straightest_points_flat, fill=self.theme['route_straightest'], tags="route_straightest", **line_options_straightest)
+
+        visibility_map = {
+            "route_left": self.show_route_left_var,
+            "route_shortest": self.show_route_shortest_var,
+            "route_diagonal": self.show_route_diagonal_var,
+            "route_straightest": self.show_route_straightest_var,
+            "route_smoothed": self.show_route_smoothed_var
+        }
+
+        line_options_left = {'width': max(1, ROUTE_WIDTH - 1), 'capstyle': tk.BUTT}
+        line_options_smoothed = {'width': ROUTE_WIDTH, 'capstyle': tk.ROUND, 'dash': (4, 4)}
+        line_options_diagonal = {'width': ROUTE_WIDTH + 4, 'capstyle': tk.ROUND, 'joinstyle': tk.ROUND}
+        line_options_shortest = {'width': ROUTE_WIDTH + 2, 'capstyle': tk.ROUND, 'joinstyle': tk.ROUND}
+        line_options_straightest = {'width': ROUTE_WIDTH, 'capstyle': tk.ROUND, 'joinstyle': tk.ROUND}
+
+        # 1. Wall follower (left-hand) - thin and always at the bottom
+        if visibility_map["route_left"].get() and len(self.route_path_left) >= 2:
+            points = [coord for r, c in self.route_path_left for coord in self.cell_center_to_pixel(r, c)]
+            if len(points) >= 4:
+                self.canvas.create_line(points, fill=self.theme['route_left'], tags="route_left", **line_options_left)
+
+        # 2. Smoothed route - above wall follower, below the others
         if SCIPY_AVAILABLE and visibility_map["route_smoothed"].get() and len(self.straightest_path_pixel_vertices) >= 4:
             try:
-                x_pts, y_pts = zip(*self.straightest_path_pixel_vertices); coords = np.array([x_pts, y_pts])
-                current_cell_size = float(self.cell_visual_size_px); default_cell_size = float(DEFAULT_CELL_VISUAL_SIZE_PX)
+                x_pts, y_pts = zip(*self.straightest_path_pixel_vertices)
+                coords = np.array([x_pts, y_pts])
+                current_cell_size = float(self.cell_visual_size_px)
+                default_cell_size = float(DEFAULT_CELL_VISUAL_SIZE_PX)
                 adj_s = BASE_SMOOTHING_FACTOR * (current_cell_size / default_cell_size)**2 if default_cell_size > 1e-6 else BASE_SMOOTHING_FACTOR
                 tck, u = splprep(coords, s=max(0, adj_s), k=3, per=0)
                 u_fine = np.linspace(u.min(), u.max(), max(50, len(x_pts) * 5))
                 x_smooth, y_smooth = splev(u_fine, tck)
                 smooth_points_flat = [c for p in zip(x_smooth, y_smooth) for c in p]
-                if len(smooth_points_flat) >= 4: self.canvas.create_line(smooth_points_flat, fill=self.theme['route_smoothed'], tags="route_smoothed", **line_options_smoothed)
-            except Exception as e: print(f"Error smoothing route: {e}"); self.update_status("Error smoothing route.")
+                if len(smooth_points_flat) >= 4:
+                    self.canvas.create_line(smooth_points_flat, fill=self.theme['route_smoothed'], tags="route_smoothed", **line_options_smoothed)
+            except Exception as e:
+                print(f"Error smoothing route: {e}")
+                self.update_status("Error smoothing route.")
+
+        # 3. Diagonal route - thicker so it stays visible even with other lines on top
+        if visibility_map["route_diagonal"].get() and self.route_path_diagonal:
+            diag_vertices = self._calculate_pixel_vertices(self.route_path_diagonal)
+            if len(diag_vertices) >= 2:
+                diag_points_flat = [coord for point in diag_vertices for coord in point]
+                self.canvas.create_line(diag_points_flat, fill=self.theme['route_diagonal'], tags="route_diagonal", **line_options_diagonal)
+
+        # 4. Shortest route
+        if visibility_map["route_shortest"].get() and self.route_path_shortest:
+            shortest_vertices = self._calculate_pixel_vertices(self.route_path_shortest)
+            if len(shortest_vertices) >= 2:
+                shortest_points_flat = [coord for point in shortest_vertices for coord in point]
+                self.canvas.create_line(shortest_points_flat, fill=self.theme['route_shortest'], tags="route_shortest", **line_options_shortest)
+
+        # 5. Straightest route - on top
+        if visibility_map["route_straightest"].get() and len(self.straightest_path_pixel_vertices) >= 2:
+            straightest_points_flat = [coord for point in self.straightest_path_pixel_vertices for coord in point]
+            self.canvas.create_line(straightest_points_flat, fill=self.theme['route_straightest'], tags="route_straightest", **line_options_straightest)
 
     def _get_neighbours(self, r, c, visited):
         neighbours = []; gs = self.grid_size

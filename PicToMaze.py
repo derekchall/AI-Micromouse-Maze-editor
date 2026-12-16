@@ -4,7 +4,8 @@ import math
 import sys
 import argparse
 import tkinter as tk
-from tkinter import ttk, filedialog
+from tkinter import ttk, filedialog, messagebox
+from collections import deque
 
 # --- CONFIGURATION ---
 CELL_PIXELS = 40
@@ -56,24 +57,91 @@ def default_goal_cells(rows, cols):
     return {(r1, c1), (r1, c2), (r2, c1), (r2, c2)}
 
 
-def apply_lens_undistort(img, slider_val):
-    """Applies radial lens distortion correction based on slider value."""
-    if slider_val < 500:
-        k1 = (slider_val - 500) / 500.0
-    else:
-        k1 = (slider_val - 500) / 1666.6
+def get_lens_params(w, h, slider_val):
+    """Computes consistent input/output camera parameters for radial lens correction."""
+    k1 = slider_val / 1000.0  # -1.000 .. +0.300 (0 = neutral)
+    f_in = float(max(w, h))
+    f_out = f_in * max(0.35, 1.0 + 0.45 * k1)
+    cx, cy = w / 2.0, h / 2.0
+    return k1, f_in, f_out, cx, cy
 
-    h_orig, w_orig = img.shape[:2]
-    if abs(k1) > 0.001:
-        zoom_comp = 1.0 + 0.6 * k1
-        focal_length = max(w_orig, h_orig) * 1.1 * zoom_comp
-        K = np.array(
-            [[focal_length, 0, w_orig / 2.0], [0, focal_length, h_orig / 2.0], [0, 0, 1.0]],
-            dtype=np.float32,
-        )
-        dist = np.array([k1, 0, 0, 0, 0], dtype=np.float32)
-        return cv2.undistort(img, K, dist)
-    return img.copy()
+
+def apply_lens_undistort(img, slider_val):
+    """Applies radial lens distortion correction with auto-zoom compensation."""
+    if slider_val == 0:
+        return img.copy()
+
+    h, w = img.shape[:2]
+    k1, f_in, f_out, cx, cy = get_lens_params(w, h, slider_val)
+    if abs(k1) <= 1e-5:
+        return img.copy()
+
+    K_in = np.array([[f_in, 0, cx], [0, f_in, cy], [0, 0, 1.0]], dtype=np.float32)
+    K_out = np.array([[f_out, 0, cx], [0, f_out, cy], [0, 0, 1.0]], dtype=np.float32)
+    dist = np.array([k1, 0, 0, 0, 0], dtype=np.float32)
+    return cv2.undistort(img, K_in, dist, None, K_out)
+
+
+def raw_to_undistorted_pts(raw_pts, w, h, slider_val):
+    """Maps raw image coordinates cleanly into the undistorted image space."""
+    k1, f_in, f_out, cx, cy = get_lens_params(w, h, slider_val)
+    if abs(k1) <= 1e-5:
+        return raw_pts.copy()
+
+    out = []
+    for ux, uy in raw_pts:
+        dx = float(ux) - cx
+        dy = float(uy) - cy
+        r_raw = math.hypot(dx, dy) / f_in
+        if r_raw < 1e-9:
+            out.append([cx, cy])
+            continue
+
+        if k1 < 0:
+            r_max = 1.0 / math.sqrt(-3.0 * k1)
+            g_max = r_max * (1.0 + k1 * r_max * r_max)
+            if r_raw >= g_max:
+                r = r_max
+            else:
+                lo, hi = 0.0, r_max
+                for _ in range(32):
+                    mid = 0.5 * (lo + hi)
+                    if mid * (1.0 + k1 * mid * mid) < r_raw:
+                        lo = mid
+                    else:
+                        hi = mid
+                r = 0.5 * (lo + hi)
+        else:
+            lo, hi = 0.0, r_raw
+            for _ in range(32):
+                mid = 0.5 * (lo + hi)
+                if mid * (1.0 + k1 * mid * mid) < r_raw:
+                    lo = mid
+                else:
+                    hi = mid
+            r = 0.5 * (lo + hi)
+
+        scale = (f_out / f_in) * (r / r_raw)
+        out.append([cx + dx * scale, cy + dy * scale])
+
+    return np.array(out, dtype="float32")
+
+
+def undistorted_to_raw_pts(undist_pts, w, h, slider_val):
+    """Maps dragged undistorted coordinates back into the raw image space."""
+    k1, f_in, f_out, cx, cy = get_lens_params(w, h, slider_val)
+    if abs(k1) <= 1e-5:
+        return undist_pts.copy()
+
+    out = []
+    for x, y in undist_pts:
+        dx = float(x) - cx
+        dy = float(y) - cy
+        r = math.hypot(dx, dy) / f_out
+        factor = (f_in / f_out) * (1.0 + k1 * r * r)
+        out.append([cx + dx * factor, cy + dy * factor])
+
+    return np.array(out, dtype="float32")
 
 
 def get_birdseye_view_from_points(image, pts, grid_rows, grid_cols, start_idx=3):
@@ -109,7 +177,10 @@ def get_birdseye_view_from_points(image, pts, grid_rows, grid_cols, start_idx=3)
 
 
 def detect_walls(warped_img, grid_rows, grid_cols, sensitivity, manual_h, manual_v):
-    """Detects walls using Adaptive Thresholding + Line-Projection peak detection."""
+    """
+    Detects walls using Adaptive Thresholding + Line-Projection peak detection.
+    Also returns whether the Start cell's right (East) wall was physically detected.
+    """
     warp_h, warp_w = warped_img.shape[:2]
     blurred = cv2.GaussianBlur(warped_img, (3, 3), 0)
 
@@ -146,15 +217,19 @@ def detect_walls(warped_img, grid_rows, grid_cols, sensitivity, manual_h, manual
             if strip.size > 0 and np.mean(np.max(strip, axis=1) > 0) >= min_coverage:
                 v_walls[row][col] = True
 
-    # Enforce outer perimeter walls & Start cell East wall
+    # Record if Start cell's East wall was physically detected before rule enforcement
+    raw_start_east_detected = True
+    if grid_rows >= 1 and grid_cols >= 2:
+        raw_start_east_detected = bool(v_walls[grid_rows - 1][1])
+        v_walls[grid_rows - 1][1] = True
+
+    # Enforce outer perimeter walls
     for col in range(grid_cols):
         h_walls[0][col] = True
         h_walls[grid_rows][col] = True
     for row in range(grid_rows):
         v_walls[row][0] = True
         v_walls[row][grid_cols] = True
-    if grid_rows >= 1 and grid_cols >= 2:
-        v_walls[grid_rows - 1][1] = True
 
     # Apply manual overrides
     for (r, c), val in manual_h.items():
@@ -164,7 +239,7 @@ def detect_walls(warped_img, grid_rows, grid_cols, sensitivity, manual_h, manual
         if 0 <= r < grid_rows and 1 <= c < grid_cols:
             v_walls[r][c] = val
 
-    return h_walls, v_walls
+    return h_walls, v_walls, raw_start_east_detected
 
 
 def find_isolated_posts(h_walls, v_walls, grid_rows, grid_cols, goal_cells):
@@ -182,6 +257,36 @@ def find_isolated_posts(h_walls, v_walls, grid_rows, grid_cols, goal_cells):
             ):
                 isolated.append((r, c))
     return isolated
+
+
+def is_maze_solvable(h_walls, v_walls, grid_rows, grid_cols, goal_cells):
+    """Checks via BFS if a valid path exists from Start (grid_rows-1, 0) to any Goal cell."""
+    if not goal_cells:
+        return False
+
+    start = (grid_rows - 1, 0)
+    visited = {start}
+    queue = deque([start])
+
+    while queue:
+        r, c = queue.popleft()
+        if (r, c) in goal_cells:
+            return True
+
+        if r > 0 and not h_walls[r][c] and (r - 1, c) not in visited:
+            visited.add((r - 1, c))
+            queue.append((r - 1, c))
+        if r < grid_rows - 1 and not h_walls[r + 1][c] and (r + 1, c) not in visited:
+            visited.add((r + 1, c))
+            queue.append((r + 1, c))
+        if c > 0 and not v_walls[r][c] and (r, c - 1) not in visited:
+            visited.add((r, c - 1))
+            queue.append((r, c - 1))
+        if c < grid_cols - 1 and not v_walls[r][c + 1] and (r, c + 1) not in visited:
+            visited.add((r, c + 1))
+            queue.append((r, c + 1))
+
+    return False
 
 
 def generate_text_maze(h_walls, v_walls, grid_rows, grid_cols, goal_cells):
@@ -227,13 +332,15 @@ class MazeScannerApp:
         self.original_image = None
         self.undistorted_image = None
         self.warped_image = None
-        self.points = None
+        self.raw_points = None  # Master coordinates stored in raw photo space
+        self.points = None      # Undistorted coordinates for current Lens Fix
         self.dragging_idx = -1
         self.start_corner_idx = 3  # Default: Bottom-Left
         self.manual_h = {}
         self.manual_v = {}
         self.h_walls = None
         self.v_walls = None
+        self.raw_start_east_detected = True
 
         # Photo Zoom & Pan state
         self.zoom = 1.0
@@ -303,15 +410,15 @@ class MazeScannerApp:
         self.view_cx = iw / 2.0
         self.view_cy = ih / 2.0
 
-        temp = apply_lens_undistort(self.original_image, 285)
-        self.points = get_centered_maze_corners(temp)
+        self.raw_points = get_centered_maze_corners(self.original_image)
+        self.points = self.raw_points.copy()
         return True
 
     def _build_ui(self):
-        self.win.geometry("1280x760")
-        self.win.minsize(860, 520)
+        self.win.geometry("1280x780")
+        self.win.minsize(900, 560)
 
-        # --- ROW 1: ACTION BUTTONS ---
+        # --- ROW 1: ACTION & SIZE BUTTONS ---
         bar1 = ttk.Frame(self.win, padding=(8, 6, 8, 2))
         bar1.pack(side=tk.TOP, fill=tk.X)
 
@@ -336,6 +443,43 @@ class MazeScannerApp:
         ttk.Button(bar1, text="Reset Goal", command=self.on_reset_goal).pack(side=tk.LEFT, padx=3)
         ttk.Button(bar1, text="Clear Edits", command=self.on_clear_edits).pack(side=tk.LEFT, padx=3)
 
+        ttk.Separator(bar1, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=8)
+
+        ttk.Button(bar1, text="16x16", width=6, command=lambda: self.set_maze_size(16, 16)).pack(
+            side=tk.LEFT, padx=2
+        )
+        ttk.Button(bar1, text="32x32", width=6, command=lambda: self.set_maze_size(32, 32)).pack(
+            side=tk.LEFT, padx=(2, 6)
+        )
+
+        ttk.Label(bar1, text="Cols").pack(side=tk.LEFT, padx=(0, 3))
+        self.cols_var = tk.IntVar(value=16)
+        cols_spin = ttk.Spinbox(
+            bar1,
+            from_=4,
+            to=MAX_MAZE_DIM,
+            width=4,
+            textvariable=self.cols_var,
+            command=self.on_size_change,
+        )
+        cols_spin.pack(side=tk.LEFT, padx=(0, 6))
+        cols_spin.bind("<Return>", lambda _e: self.on_size_change())
+        cols_spin.bind("<FocusOut>", lambda _e: self.on_size_change())
+
+        ttk.Label(bar1, text="Rows").pack(side=tk.LEFT, padx=(0, 3))
+        self.rows_var = tk.IntVar(value=16)
+        rows_spin = ttk.Spinbox(
+            bar1,
+            from_=4,
+            to=MAX_MAZE_DIM,
+            width=4,
+            textvariable=self.rows_var,
+            command=self.on_size_change,
+        )
+        rows_spin.pack(side=tk.LEFT, padx=(0, 6))
+        rows_spin.bind("<Return>", lambda _e: self.on_size_change())
+        rows_spin.bind("<FocusOut>", lambda _e: self.on_size_change())
+
         tk.Button(
             bar1,
             text="Done",
@@ -344,73 +488,45 @@ class MazeScannerApp:
             fg="white",
             activebackground="#157347",
             activeforeground="white",
-            width=10,
+            width=9,
             relief=tk.RAISED,
         ).pack(side=tk.RIGHT, padx=4)
 
-        ttk.Button(bar1, text="Cancel", command=self.on_cancel, width=10).pack(
+        ttk.Button(bar1, text="Cancel", command=self.on_cancel, width=9).pack(
             side=tk.RIGHT, padx=4
         )
 
-        # --- ROW 2: SIZE & TUNING CONTROLS ---
+        # --- ROW 2: LARGE HIGH-RESOLUTION SLIDERS ---
         bar2 = ttk.Frame(self.win, padding=(8, 2, 8, 6))
         bar2.pack(side=tk.TOP, fill=tk.X)
 
-        ttk.Label(bar2, text="Cols").pack(side=tk.LEFT, padx=(3, 3))
-        self.cols_var = tk.IntVar(value=16)
-        cols_spin = ttk.Spinbox(
-            bar2,
-            from_=4,
-            to=MAX_MAZE_DIM,
-            width=4,
-            textvariable=self.cols_var,
-            command=self.on_size_change,
-        )
-        cols_spin.pack(side=tk.LEFT, padx=(0, 8))
-        cols_spin.bind("<Return>", lambda _e: self.on_size_change())
-        cols_spin.bind("<FocusOut>", lambda _e: self.on_size_change())
-
-        ttk.Label(bar2, text="Rows").pack(side=tk.LEFT, padx=(0, 3))
-        self.rows_var = tk.IntVar(value=16)
-        rows_spin = ttk.Spinbox(
-            bar2,
-            from_=4,
-            to=MAX_MAZE_DIM,
-            width=4,
-            textvariable=self.rows_var,
-            command=self.on_size_change,
-        )
-        rows_spin.pack(side=tk.LEFT, padx=(0, 10))
-        rows_spin.bind("<Return>", lambda _e: self.on_size_change())
-        rows_spin.bind("<FocusOut>", lambda _e: self.on_size_change())
-
-        ttk.Separator(bar2, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=8)
-
-        ttk.Label(bar2, text="Lens Fix").pack(side=tk.LEFT, padx=(0, 4))
-        self.lens_var = tk.IntVar(value=285)
+        ttk.Label(bar2, text="Lens Fix").pack(side=tk.LEFT, padx=(4, 6))
+        self.lens_var = tk.IntVar(value=0)
         tk.Scale(
             bar2,
-            from_=0,
-            to=1000,
+            from_=-1000,
+            to=300,
+            resolution=1,
             orient=tk.HORIZONTAL,
             variable=self.lens_var,
             showvalue=False,
-            length=160,
+            width=18,
             command=lambda _v: self.recompute(),
-        ).pack(side=tk.LEFT, padx=(0, 12))
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 18))
 
-        ttk.Label(bar2, text="Sensitivity").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Label(bar2, text="Sensitivity").pack(side=tk.LEFT, padx=(0, 6))
         self.sens_var = tk.IntVar(value=55)
         tk.Scale(
             bar2,
             from_=0,
             to=100,
+            resolution=1,
             orient=tk.HORIZONTAL,
             variable=self.sens_var,
             showvalue=False,
-            length=140,
+            width=18,
             command=lambda _v: self.recompute(),
-        ).pack(side=tk.LEFT, padx=(0, 8))
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
 
         # --- MAIN TWO-PANE WORKSPACE ---
         workspace = ttk.Frame(self.win, padding=(6, 0, 6, 6))
@@ -425,7 +541,6 @@ class MazeScannerApp:
         self.preview_canvas = tk.Canvas(workspace, bg="#1e1e1e", highlightthickness=0)
         self.preview_canvas.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
 
-        # Photo Canvas Mouse, Wheel & Resize Events
         self.photo_canvas.bind("<ButtonPress-1>", self._on_photo_down)
         self.photo_canvas.bind("<B1-Motion>", self._on_photo_drag)
         self.photo_canvas.bind("<ButtonRelease-1>", self._on_photo_up)
@@ -437,14 +552,15 @@ class MazeScannerApp:
         self.photo_canvas.bind("<Button-5>", self._on_photo_wheel)
         self.photo_canvas.bind("<Configure>", lambda _e: self.render_photo_canvas())
 
-        # Preview Canvas Click & Resize Events
         self.preview_canvas.bind("<ButtonPress-1>", self._on_preview_click)
         self.preview_canvas.bind("<Configure>", lambda _e: self.render_preview_canvas())
 
     def on_open_photo(self):
         path = self._ask_photo()
         if path and self._load_image(path):
-            self.lens_var.set(285)
+            self._ready = False
+            self.lens_var.set(0)
+            self._ready = True
             self.recompute()
 
     def on_reset_zoom(self):
@@ -455,6 +571,11 @@ class MazeScannerApp:
         self.view_cx = iw / 2.0
         self.view_cy = ih / 2.0
         self.render_photo_canvas()
+
+    def set_maze_size(self, rows, cols):
+        self.rows_var.set(rows)
+        self.cols_var.set(cols)
+        self.on_size_change()
 
     def on_size_change(self):
         if not self._ready:
@@ -483,48 +604,76 @@ class MazeScannerApp:
         self.recompute()
 
     def on_snap(self):
-        if self.undistorted_image is None:
+        if self.undistorted_image is None or self.points is None:
             return
-        gray = get_contrast_channel(self.undistorted_image)
+
+        gray = cv2.cvtColor(self.undistorted_image, cv2.COLOR_BGR2GRAY)
+        white_score_img = np.min(self.undistorted_image, axis=2)
+
         h, w = gray.shape[:2]
         cx_m = np.mean(self.points[:, 0])
         cy_m = np.mean(self.points[:, 1])
 
-        search_radius = 14
+        search_radius = 16
         snapped = []
+
         for pt in self.points:
-            px, py = int(pt[0]), int(pt[1])
+            px, py = float(pt[0]), float(pt[1])
             dx, dy = px - cx_m, py - cy_m
             norm = math.hypot(dx, dy)
-            dir_x = (dx / norm) if norm > 0 else 0
-            dir_y = (dy / norm) if norm > 0 else 0
+            dir_x = (dx / norm) if norm > 0 else 0.0
+            dir_y = (dy / norm) if norm > 0 else 0.0
 
-            x1, y1 = max(0, px - search_radius), max(0, py - search_radius)
-            x2, y2 = min(w, px + search_radius), min(h, py + search_radius)
-            roi = gray[y1:y2, x1:x2]
-            if roi.size == 0:
+            x1 = max(0, int(px) - search_radius)
+            y1 = max(0, int(py) - search_radius)
+            x2 = min(w, int(px) + search_radius + 1)
+            y2 = min(h, int(py) + search_radius + 1)
+
+            roi_gray = gray[y1:y2, x1:x2]
+            roi_white = white_score_img[y1:y2, x1:x2]
+            if roi_gray.size == 0:
                 snapped.append(pt)
                 continue
 
-            blurred = cv2.GaussianBlur(roi, (3, 3), 0)
+            blurred = cv2.GaussianBlur(roi_gray, (3, 3), 0)
             corners = cv2.goodFeaturesToTrack(
-                blurred, maxCorners=8, qualityLevel=0.03, minDistance=2, blockSize=3
+                blurred, maxCorners=12, qualityLevel=0.02, minDistance=3, blockSize=5
             )
+
+            best_pt = None
             if corners is not None and len(corners) > 0:
-                best_c, min_cost = None, float("inf")
+                min_cost = float("inf")
+                best_roi_pt = None
                 for c in corners:
-                    gx, gy = x1 + c[0][0], y1 + c[0][1]
+                    cx_r, cy_r = float(c[0][0]), float(c[0][1])
+                    gx, gy = x1 + cx_r, y1 + cy_r
                     dist = math.hypot(gx - px, gy - py)
                     out_proj = (gx - px) * dir_x + (gy - py) * dir_y
-                    cost = dist - (0.4 * out_proj)
+
+                    wx = int(np.clip(round(cx_r), 0, roi_white.shape[1] - 1))
+                    wy = int(np.clip(round(cy_r), 0, roi_white.shape[0] - 1))
+                    w_val = float(roi_white[wy, wx])
+
+                    cost = dist - (0.35 * out_proj) - (0.025 * w_val)
                     if cost < min_cost:
                         min_cost = cost
-                        best_c = (gx, gy)
-                snapped.append([best_c[0], best_c[1]] if best_c else pt)
-            else:
-                snapped.append(pt)
+                        best_roi_pt = (cx_r, cy_r)
+
+                if best_roi_pt is not None:
+                    sub_in = np.array([[best_roi_pt]], dtype=np.float32)
+                    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.05)
+                    refined = cv2.cornerSubPix(blurred, sub_in, (3, 3), (-1, -1), criteria)
+                    rx_r, ry_r = float(refined[0][0][0]), float(refined[0][0][1])
+                    if math.hypot(rx_r - best_roi_pt[0], ry_r - best_roi_pt[1]) <= 3.0:
+                        best_pt = [x1 + rx_r, y1 + ry_r]
+                    else:
+                        best_pt = [x1 + best_roi_pt[0], y1 + best_roi_pt[1]]
+
+            snapped.append(best_pt if best_pt is not None else pt)
 
         self.points = np.array(snapped, dtype="float32")
+        k1_val = self.lens_var.get()
+        self.raw_points = undistorted_to_raw_pts(self.points, w, h, k1_val)
         self.recompute()
 
     def on_rotate(self):
@@ -538,6 +687,33 @@ class MazeScannerApp:
 
     def on_done(self):
         if self.warped_image is not None and self.h_walls is not None:
+            warnings = []
+
+            if not is_maze_solvable(
+                self.h_walls, self.v_walls, self.grid_rows, self.grid_cols, self.goal_cells
+            ):
+                warnings.append("The maze is not solvable (no path from Start to Goal).")
+
+            sr = self.grid_rows - 1
+            if (
+                self.grid_cols >= 2
+                and not self.raw_start_east_detected
+                and self.v_walls[sr][1]
+                and (sr, 1) not in self.manual_v
+            ):
+                warnings.append(
+                    "A wall was added on the right side of the Start cell even though none was detected. "
+                    "The maze has probably not been rotated correctly."
+                )
+
+            if warnings:
+                msg = "\n\n".join(warnings) + "\n\nSave anyway?"
+                proceed = messagebox.askyesno(
+                    "Maze Validation Warning", msg, icon="warning", parent=self.win
+                )
+                if not proceed:
+                    return
+
             if self.debug_image_path:
                 cv2.imwrite(self.debug_image_path, self.warped_image)
             maze_text = generate_text_maze(
@@ -559,12 +735,13 @@ class MazeScannerApp:
 
         k1_val = self.lens_var.get()
         sens_val = self.sens_var.get()
-        self.undistorted_image = apply_lens_undistort(self.original_image, k1_val)
 
-        # Render Photo Canvas (vectors stay crisp at any zoom)
+        ih, iw = self.original_image.shape[:2]
+        self.undistorted_image = apply_lens_undistort(self.original_image, k1_val)
+        self.points = raw_to_undistorted_pts(self.raw_points, iw, ih, k1_val)
+
         self.render_photo_canvas()
 
-        # --- Prepare Grid Preview Buffer (Zero text overlays) ---
         self.warped_image = get_birdseye_view_from_points(
             self.undistorted_image, self.points, self.grid_rows, self.grid_cols, self.start_corner_idx
         )
@@ -582,7 +759,6 @@ class MazeScannerApp:
             for c in range(self.grid_cols + 1):
                 cv2.circle(prev_disp, (c * CELL_PIXELS, r * CELL_PIXELS), 2, (255, 255, 255), -1)
 
-        # Visual-only Goal boxes (Green)
         for gr, gc in self.goal_cells:
             if 0 <= gr < self.grid_rows and 0 <= gc < self.grid_cols:
                 cv2.rectangle(
@@ -593,7 +769,6 @@ class MazeScannerApp:
                     2,
                 )
 
-        # Visual-only Start box (Yellow) at Bottom-Left
         sr = self.grid_rows - 1
         cv2.rectangle(
             prev_disp,
@@ -603,7 +778,7 @@ class MazeScannerApp:
             2,
         )
 
-        self.h_walls, self.v_walls = detect_walls(
+        self.h_walls, self.v_walls, self.raw_start_east_detected = detect_walls(
             self.warped_image, self.grid_rows, self.grid_cols, sens_val, self.manual_h, self.manual_v
         )
 
@@ -661,7 +836,6 @@ class MazeScannerApp:
             self.view_cx = iw / 2.0
             self.view_cy = ih / 2.0
 
-        # Crop only the visible image region for smooth, lag-free high zoom
         x0_f = self.view_cx - (cw / 2.0) / self.p_scale
         y0_f = self.view_cy - (ch / 2.0) / self.p_scale
         x1_f = self.view_cx + (cw / 2.0) / self.p_scale
@@ -687,7 +861,6 @@ class MazeScannerApp:
             self._photo_tk = self._bgr_to_tk(resized)
             self.photo_canvas.create_image(sx0, sy0, anchor=tk.NW, image=self._photo_tk)
 
-        # Draw crisp vector boundary & corner handles directly on the canvas
         screen_pts = []
         for pt in self.points:
             sx = cw / 2.0 + (pt[0] - self.view_cx) * self.p_scale
@@ -703,7 +876,6 @@ class MazeScannerApp:
             self.photo_canvas.create_oval(sx - 11, sy - 11, sx + 11, sy + 11, outline="#00ff00", width=1)
             self.photo_canvas.create_oval(sx - 3, sy - 3, sx + 3, sy + 3, fill="#ff0000", outline="")
 
-        # Cyan square marker on active Start Corner (no text)
         s = self.points.sum(axis=1)
         tl = self.points[np.argmin(s)]
         br = self.points[np.argmax(s)]
@@ -753,7 +925,6 @@ class MazeScannerApp:
         ih, iw = self.undistorted_image.shape[:2]
         base_scale = min(cw / iw, ch / ih)
 
-        # Cross-platform mouse wheel direction
         if event.num == 4 or (hasattr(event, "delta") and event.delta > 0):
             factor = 1.25
         elif event.num == 5 or (hasattr(event, "delta") and event.delta < 0):
@@ -783,7 +954,6 @@ class MazeScannerApp:
         cw = self.photo_canvas.winfo_width()
         ch = self.photo_canvas.winfo_height()
 
-        # Hit-test in screen pixels (stays consistent at any zoom level!)
         self.dragging_idx = -1
         for i, pt in enumerate(self.points):
             sx = cw / 2.0 + (pt[0] - self.view_cx) * self.p_scale
@@ -792,7 +962,6 @@ class MazeScannerApp:
                 self.dragging_idx = i
                 return
 
-        # Left-drag on empty space pans when zoomed in
         if self.zoom > 1.0:
             self.panning = True
             self.pan_start_px = (event.x, event.y)
@@ -805,10 +974,12 @@ class MazeScannerApp:
 
         if self.dragging_idx != -1:
             rx, ry = self._canvas_to_img(event.x, event.y)
-            self.points[self.dragging_idx] = [
-                np.clip(rx, 0, iw - 1),
-                np.clip(ry, 0, ih - 1),
-            ]
+            clipped = [float(np.clip(rx, 0, iw - 1)), float(np.clip(ry, 0, ih - 1))]
+            self.points[self.dragging_idx] = clipped
+            k1_val = self.lens_var.get()
+            self.raw_points[self.dragging_idx] = undistorted_to_raw_pts(
+                np.array([clipped], dtype="float32"), iw, ih, k1_val
+            )[0]
             self.recompute()
         elif self.panning:
             dx = (event.x - self.pan_start_px[0]) / self.p_scale
@@ -850,12 +1021,11 @@ class MazeScannerApp:
         fx = gx / float(CELL_PIXELS)
         fy = gy / float(CELL_PIXELS)
 
-        # Goal Selection Mode: toggle clicked cell as a Goal cell
         if self.goal_mode_var.get():
             col = int(np.clip(math.floor(fx), 0, self.grid_cols - 1))
             row = int(np.clip(math.floor(fy), 0, self.grid_rows - 1))
             if (row, col) == (self.grid_rows - 1, 0):
-                return  # Keep Start cell reserved
+                return
             if (row, col) in self.goal_cells:
                 self.goal_cells.remove((row, col))
             else:
@@ -863,7 +1033,6 @@ class MazeScannerApp:
             self.recompute()
             return
 
-        # Normal Mode: toggle nearest interior wall edge
         hr = int(round(fy))
         hc = int(np.clip(math.floor(fx), 0, self.grid_cols - 1))
         dist_h = abs(fy - hr) * CELL_PIXELS
